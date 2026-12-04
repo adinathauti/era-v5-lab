@@ -3,9 +3,16 @@
 Wraps run_dryrun2_muon_ns.py on one cloud GPU (40 GB).
 Streams bench output to Modal logs; writes result_muon_ns.json locally.
 
-Usage from repo root (--gpu is required; use a 40 GB GPU to match the report):
+Usage from repo root (--gpu is required):
   modal run teams/06-performance/jobs/modal_muon_ns.py --gpu <gpu>
   modal run teams/06-performance/jobs/modal_muon_ns.py --gpu <gpu> --smoke
+
+  # Provisional V5 shape (width 4096, seq 4096, batch+layers for a 40 GB GPU):
+  modal run teams/06-performance/jobs/modal_muon_ns.py --gpu <gpu> \\
+      --width 4096 --seq 4096 --layers 12 --n-batch 2
+
+  # Pin a specific ref (branch or tag); default is class main:
+  modal run teams/06-performance/jobs/modal_muon_ns.py --gpu <gpu> --ref main
 """
 from __future__ import annotations
 
@@ -15,32 +22,35 @@ from pathlib import Path
 
 import modal
 
-BRANCH   = "g6/w5-muon-ns-cost"
-REPO_URL = "https://github.com/adinathauti/era-v5-lab.git"
+REPO_URL = "https://github.com/theschoolofai/era-v5-lab.git"
 
 app = modal.App("g6-muon-ns-cost")
 
 image = (
     modal.Image.from_registry("pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime")
     .apt_install("git")
-    .pip_install("triton", "pyyaml")
+    .pip_install("triton==3.1.0", "pyyaml")
 )
 
 
 @app.function(image=image, timeout=1800)
 def bench(steps: int = 20, warmup: int = 5, smoke: bool = False,
-          seeds: str = "1234,4321", batch: str = "B8T2048") -> dict:
+          seeds: str = "1234,4321", batch: str = "B8T2048",
+          ref: str = "main", extra_overrides=None) -> dict:
     import subprocess, json as _json, os
     from pathlib import Path as P
+
+    if extra_overrides is None:
+        extra_overrides = []
 
     repo_dir = P("/tmp/era")
     out_dir  = P("/tmp/muon_ns_out")
     out_dir.mkdir(exist_ok=True)
 
-    # Fresh clone - always gets the latest commit on the branch.
-    print(f"[modal] cloning {BRANCH} ...", flush=True)
+    # Clone the given ref from class main.
+    print(f"[modal] cloning {ref} ...", flush=True)
     subprocess.run(
-        ["git", "clone", "--branch", BRANCH, "--depth", "1", REPO_URL, str(repo_dir)],
+        ["git", "clone", "--branch", ref, "--depth", "1", REPO_URL, str(repo_dir)],
         check=True, capture_output=True,
     )
     commit = subprocess.check_output(
@@ -49,17 +59,16 @@ def bench(steps: int = 20, warmup: int = 5, smoke: bool = False,
     print(f"[modal] commit {commit}", flush=True)
 
     import torch
-    print(f"[modal] {torch.cuda.get_device_name(0)}  "
-          f"{torch.cuda.get_device_properties(0).total_memory / 1e9:.0f} GB  "
+    print(f"[modal] {torch.cuda.get_device_properties(0).total_memory / 1e9:.0f} GB  "
           f"torch {torch.__version__}", flush=True)
 
     perf_dir = repo_dir / "teams" / "06-performance"
 
     if smoke:
-        extra = ["--steps", "3", "--warmup", "1", "--seeds", "1234"]
+        extra = ["--steps", "3", "--warmup", "1", "--seeds", "1234", *extra_overrides]
     else:
         extra = ["--steps", str(steps), "--warmup", str(warmup), "--seeds", seeds,
-                 "--batch", batch]
+                 "--batch", batch, *extra_overrides]
 
     cmd = [
         sys.executable, "-B",
@@ -88,16 +97,35 @@ def bench(steps: int = 20, warmup: int = 5, smoke: bool = False,
 @app.local_entrypoint()
 def main(
     gpu: str,
+    ref: str = "main",
     smoke: bool = False,
     steps: int = 20,
     warmup: int = 5,
     out: str = "result_muon_ns.json",
     seeds: str = "1234,4321",
     batch: str = "B8T2048",
+    width: int = 0,
+    layers: int = 0,
+    experts: int = 0,
+    seq: int = 0,
+    n_batch: int = 0,
 ):
+    extra_overrides = []
+    if width > 0:
+        extra_overrides.append(f"model.n_embd={width}")
+    if layers > 0:
+        extra_overrides.append(f"model.n_layer={layers}")
+    if experts > 0:
+        extra_overrides.append(f"model.moe.num_experts={experts}")
+    if seq > 0:
+        extra_overrides.append(f"model.block_size={seq}")
+    if n_batch > 0:
+        extra_overrides.append(f"run.batch_size={n_batch}")
+
     fn = bench.with_options(gpu=gpu)
 
-    result = fn.remote(steps=steps, warmup=warmup, smoke=smoke, seeds=seeds, batch=batch)
+    result = fn.remote(steps=steps, warmup=warmup, smoke=smoke, seeds=seeds, batch=batch,
+                       ref=ref, extra_overrides=extra_overrides)
 
     out_path = Path(out)
     out_path.write_text(json.dumps(result, indent=2))
