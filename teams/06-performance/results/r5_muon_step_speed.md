@@ -59,7 +59,7 @@ Note: `run_dryrun2_muon_ns.py` fixes `top_k=2` and `ffn_hidden=768`; the script 
 
 Spread: loop p10 1078 ms · p90 1116 ms, batched p10 1050 ms · p90 1089 ms. Peak memory 32 GB.
 
-The step and NS speedup is much smaller at d=4096 (1.03x/1.05x) than at d=512 (1.33x/4.74x). The dense `head.weight` (131072×4096) is a singleton shape group and accounts for the majority of NS time in both loop and batched — it cannot be stacked, so batching the other chains delivers little gain. The KAS fold reduces `head.weight` to 131072×64; with the production KAS head, the NS cost of the head weight drops by roughly (64/4096)² and the remaining chains (attention + expert FFN) would dominate, restoring a speedup closer to the d=512 proxy result.
+The step and NS speedup is much smaller at d=4096 (1.03x/1.05x) than at d=512 (1.33x/4.74x). The dense `head.weight` (131072×4096) is a singleton shape group and accounts for the majority of NS time in both loop and batched — it cannot be stacked, so batching the other chains delivers little gain. In the production harness, the head's 2D parameters (`W_out`, `tok_c`, `tok_u`) go to AdamW, not Muon; head NS cost is zero in production. See the AdamW-head re-time below for numbers with head excluded from Muon.
 
 GPU was SwPowerCap-throttled throughout (20 of 22 clean steps). Absolute step times are elevated; loop/batched ratios are valid.
 
@@ -68,7 +68,7 @@ Result JSON: `results/result_muon_ns_d4096.json` sha256 `4d88faa802aaa62e01775e1
 
 ## Production shape re-time: head on AdamW (d=4096, Sun 6 Dec)
 
-**Config:** same as above (d=4096, 8L, 12 experts per-GPU, top-2, ffn\_hidden=768, B=1×4096, bf16, 2 seeds), with `optim.muon_no_head=true` — `head.weight` routed to AdamW instead of Muon. This matches the production setup: the KAS v10 fold head does not expose a dense linear `head.weight` eligible for Muon NS. Numbers are seed-averaged.
+**Config:** same as above (d=4096, 8L, 12 experts per-GPU, top-2, ffn\_hidden=768, B=1×4096, bf16, 2 seeds), with `optim.muon_no_head=true` — `head.weight` routed to AdamW instead of Muon. In the production harness, the KAS head's 2D parameters (`W_out`, `tok_c`, `tok_u`) go to AdamW regardless of shape; head NS cost is zero in production. Numbers are seed-averaged.
 
 | impl | step ms | NS ms | NS %step | NS %Muon | NS calls |
 |---|---:|---:|---:|---:|---:|
@@ -81,6 +81,8 @@ Result JSON: `results/result_muon_ns_d4096.json` sha256 `4d88faa802aaa62e01775e1
 Spread: loop p10 781 ms · p90 816 ms, batched p10 753 ms · p90 788 ms. Peak memory 34 GB.
 
 Excluding `head.weight` from Muon removes ~288 ms of NS time (628 → 341 ms loop). The remaining 234 chains form 6 shape groups (attention projections, KV projections, expert gate/up, expert down, ke2 embeddings, router). These are large matrices at d=4096 and are compute-bound; batching still reduces launch overhead but the per-group NS compute dominates, giving a 1.107x NS speedup rather than the 4.74x seen at d=512 where matrices are smaller. The step speedup of 1.038x is consistent with NS being 42% of the step in this configuration.
+
+The dense bench `head.weight` (131072×4096) used here does not exist in the production model. The KAS head's 2D parameters (`W_out`, `tok_c`, `tok_u`) go to AdamW in the production harness; production head NS cost is zero, not reduced by a fold ratio.
 
 GPU was SwPowerCap-throttled throughout. Absolute times elevated; loop/batched ratios valid.
 
