@@ -11,6 +11,11 @@ Usage from repo root (--gpu is required):
   modal run teams/06-performance/jobs/modal_muon_ns.py --gpu <gpu> \\
       --width 4096 --seq 4096 --layers 12 --n-batch 2
 
+  # Re-time with head.weight on AdamW (production KAS head picture):
+  modal run teams/06-performance/jobs/modal_muon_ns.py --gpu <gpu> \\
+      --width 4096 --layers 8 --seq 4096 --n-batch 1 --experts 12 --no-head \\
+      --out result_muon_ns_d4096_adamw_head.json
+
   # Pin a specific ref (branch or tag); default is class main:
   modal run teams/06-performance/jobs/modal_muon_ns.py --gpu <gpu> --ref main
 """
@@ -36,21 +41,22 @@ image = (
 @app.function(image=image, timeout=1800)
 def bench(steps: int = 20, warmup: int = 5, smoke: bool = False,
           seeds: str = "1234,4321", batch: str = "B8T2048",
-          ref: str = "main", extra_overrides=None) -> dict:
+          ref: str = "main", repo: str = "", extra_overrides=None) -> dict:
     import subprocess, json as _json, os
     from pathlib import Path as P
 
     if extra_overrides is None:
         extra_overrides = []
 
+    clone_url = repo if repo else REPO_URL
     repo_dir = P("/tmp/era")
     out_dir  = P("/tmp/muon_ns_out")
     out_dir.mkdir(exist_ok=True)
 
-    # Clone the given ref from class main.
-    print(f"[modal] cloning {ref} ...", flush=True)
+    # Clone the given ref.
+    print(f"[modal] cloning {ref} from {clone_url} ...", flush=True)
     subprocess.run(
-        ["git", "clone", "--branch", ref, "--depth", "1", REPO_URL, str(repo_dir)],
+        ["git", "clone", "--branch", ref, "--depth", "1", clone_url, str(repo_dir)],
         check=True, capture_output=True,
     )
     commit = subprocess.check_output(
@@ -98,6 +104,7 @@ def bench(steps: int = 20, warmup: int = 5, smoke: bool = False,
 def main(
     gpu: str,
     ref: str = "main",
+    repo: str = "",
     smoke: bool = False,
     steps: int = 20,
     warmup: int = 5,
@@ -109,6 +116,7 @@ def main(
     experts: int = 0,
     seq: int = 0,
     n_batch: int = 0,
+    no_head: bool = False,
 ):
     extra_overrides = []
     if width > 0:
@@ -121,11 +129,13 @@ def main(
         extra_overrides.append(f"model.block_size={seq}")
     if n_batch > 0:
         extra_overrides.append(f"run.batch_size={n_batch}")
+    if no_head:
+        extra_overrides.append("optim.muon_no_head=true")
 
     fn = bench.with_options(gpu=gpu)
 
     result = fn.remote(steps=steps, warmup=warmup, smoke=smoke, seeds=seeds, batch=batch,
-                       ref=ref, extra_overrides=extra_overrides)
+                       ref=ref, repo=repo, extra_overrides=extra_overrides)
 
     out_path = Path(out)
     out_path.write_text(json.dumps(result, indent=2))
